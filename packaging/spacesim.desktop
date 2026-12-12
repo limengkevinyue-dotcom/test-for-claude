@@ -6,4 +6,4 @@ Comment=Hydrodynamic and N-body simulations of asteroid impacts
 Exec=opensph
 Icon=applications-science
 Terminal=false
-Categories=Science;Astronomy;Physics;Education;
+Categories=Science;Astronomy;Physics;
