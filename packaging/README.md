@@ -40,13 +40,17 @@ A desktop entry ("OpenSPH") is added to the application menu.
 
 ## Verification (Ubuntu 24.04, 2026-12-12)
 
-Built package: 2,661,106 bytes, SHA-256
-`5f3c29912318a7dae1bef2ff32c0760cf7ee63a7a9898f8bb21259b86b3989b9`
+Built package: 2,661,200 bytes, SHA-256
+`71de48cced744fa4dae51d6450dfa68842f342dd8e9f076537d00c8eff09a536`
 (rebuilding gives a different hash because the changelog carries the build date).
 
 - Installs with `apt`; all shared libraries resolve; no RUNPATH.
 - No AVX instructions, so it runs on any x86-64-v2 CPU (SSE4.2, 2009 onward).
 - `opensph` starts and shows its main window (tested under Xvfb).
+- Clean-install test in a fresh `ubuntu:24.04` container (no build tools):
+  installs with only runtime dependencies, runs the impact and N-body
+  simulations, starts the GUI, passes `desktop-file-validate`, and
+  `apt purge` leaves no files behind.
 - `opensph-cli` and `opensph-info` run.
 - lintian: only the placeholder maintainer address (`packager@localhost`)
   and missing man pages remain.
