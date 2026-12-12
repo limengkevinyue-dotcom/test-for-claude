@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OpenSPH Studio
+GenericName=Real-time Space Simulation
+Comment=Run and watch asteroid impacts, galaxy collisions and more in real time
+Exec=opensph-studio
+Icon=applications-science
+Terminal=false
+Categories=Science;Astronomy;Physics;
+Keywords=SPH;N-body;asteroid;galaxy;simulation;spacesim;

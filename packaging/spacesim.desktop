@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=OpenSPH
-GenericName=SPH and N-body Simulation
+Name=OpenSPH Editor
+GenericName=SPH and N-body Simulation Editor
 Comment=Hydrodynamic and N-body simulations of asteroid impacts
 Exec=opensph
 Icon=applications-science
