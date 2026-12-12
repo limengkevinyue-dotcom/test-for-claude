@@ -1,9 +1,16 @@
 #include "Simulation.h"
 
 #include "Sph.h"
+#include "gravity/AggregateSolver.h"
+#include "gravity/Handoff.h"
 #include "io/FileManager.h"
 #include "run/Node.h"
+#include "run/jobs/InitialConditionJobs.h"
+#include "run/jobs/MaterialJobs.h"
+#include "run/jobs/ParticleJobs.h"
 #include "run/jobs/Presets.h"
+#include "run/jobs/SimulationJobs.h"
+#include "sph/Materials.h"
 
 #include <chrono>
 
@@ -162,7 +169,7 @@ Simulation::~Simulation() {
     stop();
 }
 
-void Simulation::start(int scenarioIndex, int particleCount, double durationOverride) {
+void Simulation::reset() {
     stop();
     abort_ = false;
     paused_ = false;
@@ -175,12 +182,14 @@ void Simulation::start(int scenarioIndex, int particleCount, double durationOver
         startWall_ = nowSeconds();
     }
     state_ = RunState::Preparing;
+}
 
-    const Scenario sc = scenarios().at(scenarioIndex);
-    worker_ = std::thread([this, sc, particleCount, durationOverride] {
+template <typename Build>
+void Simulation::launch(Build build, double durationOverride) {
+    worker_ = std::thread([this, build, durationOverride] {
         try {
             UniqueNameManager names;
-            SharedPtr<JobNode> node = Presets::make(Presets::Id(sc.presetId), names, Size(particleCount));
+            SharedPtr<JobNode> node = build(names);
             // No console log: the app shows progress itself, and OpenSPH's standard log
             // writer crashes on pure N-body runs (it reads neighbour statistics that only
             // SPH solvers produce). Verbosity 0 selects OpenSPH's null log writer.
@@ -218,6 +227,169 @@ void Simulation::start(int scenarioIndex, int particleCount, double durationOver
             setStage("Finished");
         }
     });
+}
+
+void Simulation::start(int scenarioIndex, int particleCount, double durationOverride) {
+    reset();
+    const Scenario sc = scenarios().at(scenarioIndex);
+    launch(
+        [sc, particleCount](UniqueNameManager& names) {
+            return Presets::make(Presets::Id(sc.presetId), names, Size(particleCount));
+        },
+        durationOverride);
+}
+
+namespace {
+
+/// Converts SPH particles into solid spheres like OpenSPH's handoff job, but keeps
+/// each body separate (its own material and flag) so it can become one rigid aggregate.
+class RigidHandoffJob : public IParticleJob {
+public:
+    using IParticleJob::IParticleJob;
+
+    String className() const override {
+        return "studio rigid handoff";
+    }
+    UnorderedMap<String, ExtJobType> getSlots() const override {
+        return { { "particles", JobType::PARTICLES } };
+    }
+    VirtualSettings getSettings() override {
+        VirtualSettings connector;
+        addGenericCategory(connector, instName);
+        return connector;
+    }
+    void evaluate(const RunSettings& UNUSED(global), IRunCallbacks& UNUSED(callbacks)) override {
+        Storage input = std::move(this->getInput<ParticleData>("particles")->storage);
+        HandoffParams params;
+        params.radiusType = HandoffRadius::EQUAL_VOLUME;
+        params.removeSublimated = false;  // keep particle order so the bodies line up
+        const Storage all = smoothedToSolidHandoff(input, params);
+        ArrayView<const Vector> r = all.getValue<Vector>(QuantityId::POSITION);
+        ArrayView<const Vector> v = all.getDt<Vector>(QuantityId::POSITION);
+        ArrayView<const Float> m = all.getValue<Float>(QuantityId::MASS);
+        const bool hasFlags = input.has(QuantityId::FLAG);
+
+        // One storage material per body: OpenSPH's aggregate solver turns each
+        // material into one rigid aggregate.
+        Storage spheres;
+        for (Size matId = 0; matId < input.getMaterialCnt(); ++matId) {
+            const IndexSequence seq = input.getMaterial(matId).sequence();
+            Array<Vector> rs, vs;
+            Array<Float> ms;
+            Array<Size> fs;
+            for (Size i : seq) {
+                rs.push(r[i]);
+                vs.push(v[i]);
+                ms.push(m[i]);
+                fs.push(hasFlags ? input.getValue<Size>(QuantityId::FLAG)[i] : matId);
+            }
+            Storage body(makeAuto<NullMaterial>(EMPTY_SETTINGS));
+            body.insert<Vector>(QuantityId::POSITION, OrderEnum::SECOND, std::move(rs));
+            body.getDt<Vector>(QuantityId::POSITION) = std::move(vs);
+            body.insert<Float>(QuantityId::MASS, OrderEnum::ZERO, std::move(ms));
+            body.insert<Size>(QuantityId::FLAG, OrderEnum::ZERO, std::move(fs));
+            if (spheres.empty()) {
+                spheres = std::move(body);
+            } else {
+                spheres.merge(std::move(body));
+            }
+        }
+        result = makeShared<ParticleData>();
+        result->storage = std::move(spheres);
+    }
+};
+
+SharedPtr<JobNode> buildScene(const Scene& scene, UniqueNameManager& names) {
+    if (scene.bodies.empty()) {
+        throw std::runtime_error("The scene has no bodies. Add at least one object first.");
+    }
+    const std::vector<int> counts = scene.particleCounts();
+    const EnumWrapper forces = EnumWrapper::fromFlags(
+        ForceEnum::PRESSURE | ForceEnum::SOLID_STRESS | ForceEnum::SELF_GRAVITY);
+    const EnumWrapper criteria =
+        EnumWrapper::fromFlags(TimeStepCriterionEnum::COURANT | TimeStepCriterionEnum::DIVERGENCE);
+
+    std::vector<SharedPtr<JobNode>> placed;
+    for (std::size_t i = 0; i < scene.bodies.size(); ++i) {
+        const Body& b = scene.bodies[i];
+        const BodyKindInfo& info = kindInfo(b.kind);
+        const String label = String::fromAscii(b.name.c_str());
+
+        BodySettings params = getMaterial(MaterialEnum(info.material))->getParams();
+        params.set(BodySettingsId::ENERGY, 0._f);
+        if (info.equilibrium) {
+            // Large bodies are held together by gravity; strength would only stiffen the run.
+            params.set(BodySettingsId::RHEOLOGY_YIELDING, YieldingEnum::DUST);
+        }
+        SharedPtr<JobNode> material = makeNode<MaterialJob>(names.getName(label + " material"), params);
+
+        SharedPtr<JobNode> ic = makeNode<MonolithicBodyIc>(names.getName(label));
+        VirtualSettings icSettings = ic->getSettings();
+        icSettings.set("useMaterialSlot", true);
+        icSettings.set(BodySettingsId::BODY_RADIUS, Float(b.radius / 1.e3));  // km
+        icSettings.set(BodySettingsId::PARTICLE_COUNT, counts[i]);
+        icSettings.set(BodySettingsId::INITIAL_DISTRIBUTION,
+            EnumWrapper(DistributionEnum::PARAMETRIZED_SPIRALING));
+        material->connect(ic, "material");
+
+        SharedPtr<JobNode> last = ic;
+        if (info.equilibrium) {
+            SharedPtr<JobNode> eq = makeNode<EquilibriumDensityIc>(names.getName(label + " equilibrium"));
+            last->connect(eq, "particles");
+            last = eq;
+        }
+
+        SharedPtr<JobNode> tr = makeNode<TransformParticlesJob>(names.getName(label + " placement"));
+        VirtualSettings trSettings = tr->getSettings();
+        trSettings.set("offset", Vector(b.pos[0], b.pos[1], b.pos[2]) / 1.e3_f);             // km
+        trSettings.set("velocity_offset", Vector(b.vel[0], b.vel[1], b.vel[2]) / 1.e3_f);    // km/s
+        trSettings.set("spin", Vector(0._f, 0._f, Float(b.spin)));                         // rev/day
+        last->connect(tr, "particles");
+        placed.push_back(tr);
+    }
+
+    SharedPtr<JobNode> joined = placed.front();
+    if (placed.size() > 1) {
+        joined = makeNode<MultiJoinParticlesJob>(names.getName("scene"));
+        VirtualSettings js = joined->getSettings();
+        js.set("slot_cnt", int(placed.size()));
+        js.set("com", false);
+        js.set("unique_flags", true);
+        for (std::size_t i = 0; i < placed.size(); ++i) {
+            placed[i]->connect(joined, "particles " + toString(i + 1));
+        }
+    }
+
+    if (scene.physics == Physics::RigidBodies) {
+        SharedPtr<JobNode> handoff = makeNode<RigidHandoffJob>(names.getName("to rigid bodies"));
+        joined->connect(handoff, "particles");
+        RunSettings settings = EMPTY_SETTINGS;
+        // Each body is one rigid aggregate of spheres (OpenSPH's aggregate solver);
+        // aggregates that touch stick together.
+        settings.set(RunSettingsId::NBODY_AGGREGATES_ENABLE, true)
+            .set(RunSettingsId::NBODY_AGGREGATES_SOURCE, AggregateEnum::MATERIALS)
+            .set(RunSettingsId::RUN_END_TIME, Float(scene.duration))
+            .set(RunSettingsId::TIMESTEPPING_MAX_TIMESTEP, Float(scene.duration / 300.0));
+        SharedPtr<JobNode> run = makeNode<NBodyJob>(names.getName("gravity"), settings);
+        handoff->connect(run, "particles");
+        return run;
+    }
+
+    SharedPtr<JobNode> run = makeNode<SphJob>(names.getName("simulation"));
+    VirtualSettings rs = run->getSettings();
+    rs.set(RunSettingsId::SPH_SOLVER_FORCES, forces);
+    rs.set(RunSettingsId::TIMESTEPPING_CRITERION, criteria);
+    rs.set(RunSettingsId::RUN_END_TIME, Float(scene.duration));
+    rs.set(RunSettingsId::TIMESTEPPING_MAX_TIMESTEP, Float(scene.duration / 300.0));
+    joined->connect(run, "particles");
+    return run;
+}
+
+} // namespace
+
+void Simulation::startScene(const Scene& scene) {
+    reset();
+    launch([scene](UniqueNameManager& names) { return buildScene(scene, names); }, -1.0);
 }
 
 void Simulation::pause(bool paused) {

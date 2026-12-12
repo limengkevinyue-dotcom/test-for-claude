@@ -1,9 +1,11 @@
 // OpenSPH Studio: a native Linux front end for the OpenSPH simulation engine.
 // Dear ImGui interface + OpenGL particle renderer; OpenSPH does the physics.
 
+#include "Editor.h"
 #include "Palette.h"
 #include "Renderer.h"
 #include "Simulation.h"
+#include "Ui.h"
 
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
@@ -38,6 +40,9 @@ struct Options {
     double snapshotAfter = 10.0;         ///< seconds of wallclock after start
     int style = -1;
     int width = 1600, height = 900;
+    bool sandbox = false;
+    const char* scenePath = nullptr;
+    int example = -1;
 };
 
 void usage() {
@@ -45,12 +50,15 @@ void usage() {
         "Usage: opensph-studio [options]\n"
         "  --scenario N        scenario index to select (0-%d)\n"
         "  --particles N       particle count\n"
-        "  --start             start the selected scenario immediately\n"
+        "  --start             start the selected scenario (or sandbox scene) immediately\n"
+        "  --sandbox           open the sandbox editor\n"
+        "  --scene FILE        open a saved sandbox scene\n"
+        "  --example N         open sandbox example N (0-%d)\n"
         "  --style glow|spheres\n"
         "  --size WxH          initial window size\n"
         "  --screenshot FILE   save a PPM screenshot after --after seconds and exit\n"
         "  --after S           seconds to wait before the screenshot (default 10)\n",
-        int(scenarios().size()) - 1);
+        int(scenarios().size()) - 1, exampleCount() - 1);
 }
 
 bool parseOptions(int argc, char** argv, Options& o) {
@@ -66,6 +74,14 @@ bool parseOptions(int argc, char** argv, Options& o) {
             o.scenario = std::atoi(next("--scenario"));
         } else if (!std::strcmp(argv[i], "--particles")) {
             o.particles = std::atoi(next("--particles"));
+        } else if (!std::strcmp(argv[i], "--sandbox")) {
+            o.sandbox = true;
+        } else if (!std::strcmp(argv[i], "--scene")) {
+            o.scenePath = next("--scene");
+            o.sandbox = true;
+        } else if (!std::strcmp(argv[i], "--example")) {
+            o.example = std::atoi(next("--example"));
+            o.sandbox = true;
         } else if (!std::strcmp(argv[i], "--start")) {
             o.autostart = true;
         } else if (!std::strcmp(argv[i], "--style")) {
@@ -93,15 +109,6 @@ bool parseOptions(int argc, char** argv, Options& o) {
 }
 
 // ------------------------------------------------------------------ theme
-
-const ImVec4 kAccent(0.24f, 0.78f, 0.90f, 1.00f);
-const ImVec4 kAccentDim(0.24f, 0.78f, 0.90f, 0.45f);
-const ImVec4 kText(0.86f, 0.90f, 0.96f, 1.00f);
-const ImVec4 kTextDim(0.55f, 0.62f, 0.72f, 1.00f);
-
-ImFont* gFontBody = nullptr;
-ImFont* gFontLarge = nullptr;
-ImFont* gFontSmall = nullptr;
 
 void applyTheme(float scale) {
     ImGuiStyle& s = ImGui::GetStyle();
@@ -179,23 +186,6 @@ void loadFonts(float scale) {
 
 // ------------------------------------------------------------------ formatting
 
-std::string formatTime(double t) {
-    char buf[64];
-    const double a = std::fabs(t);
-    if (a < 120.0) {
-        std::snprintf(buf, sizeof(buf), "%.2f s", t);
-    } else if (a < 7200.0) {
-        std::snprintf(buf, sizeof(buf), "%.1f min", t / 60.0);
-    } else if (a < 2.0 * 86400.0) {
-        std::snprintf(buf, sizeof(buf), "%.2f h", t / 3600.0);
-    } else if (a < 2.0 * 3.15576e7) {
-        std::snprintf(buf, sizeof(buf), "%.1f days", t / 86400.0);
-    } else {
-        std::snprintf(buf, sizeof(buf), "%.3g yr", t / 3.15576e7);
-    }
-    return buf;
-}
-
 std::string formatValue(double v) {
     char buf[32];
     const double a = std::fabs(v);
@@ -217,8 +207,64 @@ struct ColorSettings {
     float range[2] = { 0.f, 1.f };
 };
 
+/// Recorded frames of the current run, for scrubbing back through it.
+struct History {
+    std::vector<Snapshot> frames;
+    std::size_t bytes = 0;
+    std::size_t limit = std::size_t(768) << 20;
+    int stride = 1;
+    int counter = 0;
+
+    static std::size_t sizeOf(const Snapshot& s) {
+        std::size_t n = s.pos.size();
+        for (const auto& f : s.fields) {
+            n += f.size();
+        }
+        return n * sizeof(float) + sizeof(Snapshot);
+    }
+    void clear() {
+        frames.clear();
+        bytes = 0;
+        stride = 1;
+        counter = 0;
+    }
+    void add(const Snapshot& s) {
+        if (s.count() == 0 || (counter++ % stride) != 0) {
+            return;
+        }
+        frames.push_back(s);
+        bytes += sizeOf(s);
+        if (bytes > limit && frames.size() > 4) {
+            // thin out: keep every other frame and record half as often from now on
+            std::vector<Snapshot> kept;
+            bytes = 0;
+            for (std::size_t i = 0; i < frames.size(); i += 2) {
+                bytes += sizeOf(frames[i]);
+                kept.push_back(std::move(frames[i]));
+            }
+            frames.swap(kept);
+            stride *= 2;
+        }
+    }
+};
+
+enum class Follow { None = 0, CentreOfMass = 1, Body = 2 };
+
 struct App {
     Options opt;
+    Editor editor;
+    bool sandbox = false;   ///< left panel shows the sandbox editor
+    bool editing = true;    ///< sandbox: editing the scene (no run on screen)
+    bool editorMouse = false;
+    bool particlesShown = true;
+    History history;
+    int replay = -1;        ///< history frame on screen, -1 for live
+    bool replayPlaying = false;
+    float replayFps = 30.f;
+    double replayClock = 0.0;
+    Snapshot live;
+    Follow follow = Follow::None;
+    int followBody = 0;
     GLFWwindow* window = nullptr;
     Renderer renderer;
     Simulation sim;
@@ -252,9 +298,9 @@ struct App {
     bool showAbout = false;
     bool autoOrbit = false;
     float orbitSpeed = 0.15f;
-    bool trackCenter = false;
     float uiScale = 1.f;
     bool styleForced = false;  ///< --style given on the command line
+    int sandboxTabRequest = -1;  ///< select a tab programmatically (0 scenarios, 1 sandbox)
 };
 
 const char* stateName(RunState s) {
@@ -275,7 +321,51 @@ const char* stateName(RunState s) {
     return "";
 }
 
+void resetView(App& app) {
+    app.frameOnNext = true;
+    app.autoFrame = true;
+    app.goal.valid = false;
+    app.snap = Snapshot{};
+    app.live = Snapshot{};
+    app.history.clear();
+    app.replay = -1;
+    app.replayPlaying = false;
+    app.lastStage = -1;
+    app.renderer.upload({}, {});
+}
+
+void startSceneRun(App& app) {
+    if (app.editor.scene.bodies.empty()) {
+        return;
+    }
+    if (!app.styleForced) {
+        app.render.style = Style::Spheres;
+    }
+    app.render.particleScale = 0.5f;
+    app.render.intensity = 1.f;
+    app.color.field = Field::Body;
+    app.color.autoRange = true;
+    app.sim.startScene(app.editor.scene);
+    app.runningScenario = -2;
+    app.editing = false;
+    resetView(app);
+    // start from the editor's view of the scene, then let auto-framing take over
+    app.editor.frame(app.camera);
+    app.frameOnNext = false;
+}
+
+void backToEditor(App& app) {
+    app.sim.stop();
+    app.editing = true;
+    app.runningScenario = -1;
+    resetView(app);
+}
+
 void startRun(App& app) {
+    if (app.sandbox) {
+        startSceneRun(app);
+        return;
+    }
     const Scenario& sc = scenarios()[app.scenario];
     if (!app.styleForced) {
         app.render.style = Style(sc.style);
@@ -284,11 +374,42 @@ void startRun(App& app) {
     app.render.intensity = sc.brightness;
     app.sim.start(app.scenario, app.particles, app.overrideDuration ? double(app.duration) : 0.0);
     app.runningScenario = app.scenario;
-    app.frameOnNext = true;
-    app.autoFrame = true;
-    app.goal.valid = false;
-    app.snap = Snapshot{};
-    app.renderer.upload({}, {});
+    resetView(app);
+}
+
+/// Median position of the particles of one body (robust when it breaks up).
+bool bodyCentre(const Snapshot& s, int flag, float out[3]) {
+    if (!s.hasField[int(Field::Body)]) {
+        return false;
+    }
+    const std::vector<float>& f = s.fields[int(Field::Body)];
+    std::vector<float> c[3];
+    for (std::size_t i = 0; i < s.count(); ++i) {
+        if (int(f[i]) == flag) {
+            for (int k = 0; k < 3; ++k) {
+                c[k].push_back(s.pos[4 * i + k]);
+            }
+        }
+    }
+    if (c[0].empty()) {
+        return false;
+    }
+    for (int k = 0; k < 3; ++k) {
+        std::nth_element(c[k].begin(), c[k].begin() + c[k].size() / 2, c[k].end());
+        out[k] = c[k][c[k].size() / 2];
+    }
+    return true;
+}
+
+int bodyCount(const Snapshot& s) {
+    if (!s.hasField[int(Field::Body)]) {
+        return 0;
+    }
+    int n = 0;
+    for (float v : s.fields[int(Field::Body)]) {
+        n = std::max(n, int(v) + 1);
+    }
+    return std::min(n, 64);
 }
 
 /// Computes a camera target and distance that keep most particles in view.
@@ -429,16 +550,6 @@ void paletteStrip(const Palette& pal, ImVec2 size) {
     ImGui::Dummy(size);
 }
 
-bool accentButton(const char* label, ImVec2 size) {
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.13f, 0.55f, 0.68f, 0.95f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.66f, 0.80f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.24f, 0.78f, 0.90f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 1.0f, 1.0f, 1.0f));
-    const bool r = ImGui::Button(label, size);
-    ImGui::PopStyleColor(4);
-    return r;
-}
-
 void menuBar(App& app) {
     if (!ImGui::BeginMainMenuBar()) {
         return;
@@ -450,8 +561,11 @@ void menuBar(App& app) {
     const RunState st = app.sim.state();
     const bool active = st == RunState::Running || st == RunState::Paused || st == RunState::Preparing;
     if (ImGui::BeginMenu("Simulation")) {
-        if (ImGui::MenuItem("Launch selected scenario", "Enter")) {
+        if (ImGui::MenuItem(app.sandbox ? "Run sandbox scene" : "Launch selected scenario", "Enter")) {
             startRun(app);
+        }
+        if (ImGui::MenuItem("Back to editor", nullptr, false, app.sandbox && !app.editing)) {
+            backToEditor(app);
         }
         if (ImGui::MenuItem(st == RunState::Paused ? "Resume" : "Pause", "Space", false,
                 st == RunState::Running || st == RunState::Paused)) {
@@ -467,7 +581,14 @@ void menuBar(App& app) {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("View")) {
-        ImGui::MenuItem("Scenario panel", nullptr, &app.showScenario);
+        if (ImGui::MenuItem("Scenarios", nullptr, !app.sandbox)) {
+            app.sandbox = false;
+        }
+        if (ImGui::MenuItem("Sandbox editor", nullptr, app.sandbox)) {
+            app.sandbox = true;
+        }
+        ImGui::Separator();
+        ImGui::MenuItem("Left panel", nullptr, &app.showScenario);
         ImGui::MenuItem("Appearance panel", nullptr, &app.showAppearance);
         ImGui::MenuItem("Show interface", "Tab", &app.showUi);
         ImGui::Separator();
@@ -476,7 +597,9 @@ void menuBar(App& app) {
         }
         ImGui::MenuItem("Auto-frame camera", "A", &app.autoFrame);
         ImGui::MenuItem("Auto-orbit camera", "O", &app.autoOrbit);
-        ImGui::MenuItem("Track centre of mass", nullptr, &app.trackCenter);
+        if (ImGui::MenuItem("Follow centre of mass", nullptr, app.follow == Follow::CentreOfMass)) {
+            app.follow = app.follow == Follow::CentreOfMass ? Follow::None : Follow::CentreOfMass;
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) {
@@ -509,8 +632,41 @@ void scenarioPanel(App& app, float top, float bottom) {
     const float w = 340.f * app.uiScale;
     ImGui::SetNextWindowPos(ImVec2(12.f, top + 12.f), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(w, bottom - top - 24.f), ImGuiCond_Always);
-    ImGui::Begin("Scenario", &app.showScenario,
+    ImGui::Begin("Create", &app.showScenario,
         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+
+    if (ImGui::BeginTabBar("mode")) {
+        if (ImGui::BeginTabItem("Scenarios", nullptr, app.sandboxTabRequest == 0 ? ImGuiTabItemFlags_SetSelected : 0)) {
+            app.sandbox = false;
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Sandbox", nullptr, app.sandboxTabRequest == 1 ? ImGuiTabItemFlags_SetSelected : 0)) {
+            app.sandbox = true;
+            ImGui::EndTabItem();
+        }
+        app.sandboxTabRequest = -1;
+        ImGui::EndTabBar();
+    }
+    if (app.sandbox) {
+        if (!app.editing) {
+            ImGui::SeparatorText("Running scene");
+            ImGui::PushTextWrapPos(0.f);
+            ImGui::TextColored(kTextDim, "The scene is being simulated. Go back to the editor to change it "
+                                         "and run it again.");
+            ImGui::PopTextWrapPos();
+            if (accentButton("Back to editor", ImVec2(-1, 40.f * app.uiScale))) {
+                backToEditor(app);
+            }
+        } else {
+            ImGui::BeginChild("sandbox", ImVec2(0, 0), ImGuiChildFlags_None);
+            if (app.editor.panel(app.uiScale)) {
+                startSceneRun(app);
+            }
+            ImGui::EndChild();
+        }
+        ImGui::End();
+        return;
+    }
 
     ImGui::SeparatorText("Choose a scenario");
     const auto& list = scenarios();
@@ -652,8 +808,44 @@ void appearancePanel(App& app, float top, float bottom, float width) {
         ImGui::SetTooltip("Keep the particles in view. Panning or zooming turns this off.");
     }
     ImGui::Checkbox("Auto-orbit", &app.autoOrbit);
-    ImGui::SameLine();
-    ImGui::Checkbox("Track centre", &app.trackCenter);
+    {
+        const int bodies = bodyCount(app.snap);
+        char current[64];
+        if (app.follow == Follow::Body) {
+            std::snprintf(current, sizeof(current), "Body %d", app.followBody + 1);
+        }
+        ImGui::TextUnformatted("Follow");
+        ImGui::SameLine(labelW);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##follow", app.follow == Follow::None ? "Nothing"
+                                          : app.follow == Follow::CentreOfMass ? "Centre of mass" : current)) {
+            if (ImGui::Selectable("Nothing", app.follow == Follow::None)) {
+                app.follow = Follow::None;
+            }
+            if (ImGui::Selectable("Centre of mass", app.follow == Follow::CentreOfMass)) {
+                app.follow = Follow::CentreOfMass;
+            }
+            for (int b = 0; b < bodies; ++b) {
+                ImGui::PushID(b);
+                const Rgb col = categorical(b);
+                ImGui::ColorButton("##c", ImVec4(col.r, col.g, col.b, 1), ImGuiColorEditFlags_NoTooltip,
+                    ImVec2(ImGui::GetTextLineHeight(), ImGui::GetTextLineHeight()));
+                ImGui::SameLine();
+                char name[32];
+                std::snprintf(name, sizeof(name), "Body %d", b + 1);
+                if (ImGui::Selectable(name, app.follow == Follow::Body && app.followBody == b)) {
+                    app.follow = Follow::Body;
+                    app.followBody = b;
+                    app.autoFrame = false;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Keep the camera centred on the whole system or on one body.");
+        }
+    }
     if (app.autoOrbit) {
         slider("Speed", &app.orbitSpeed, -1.f, 1.f, "%.2f", false);
     }
@@ -695,12 +887,26 @@ void transportBar(App& app, float y, float width, float height, float fps) {
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::BeginDisabled(app.runningScenario < 0);
+    ImGui::BeginDisabled(app.runningScenario == -1);
     if (ImGui::Button("Restart", bs)) {
-        app.scenario = std::max(app.runningScenario, 0);
-        startRun(app);
+        if (app.runningScenario == -2) {
+            startSceneRun(app);
+        } else {
+            app.scenario = std::max(app.runningScenario, 0);
+            app.sandbox = false;
+            startRun(app);
+        }
     }
     ImGui::EndDisabled();
+    if (app.sandbox && !app.editing) {
+        ImGui::SameLine();
+        if (ImGui::Button("Editor", bs)) {
+            backToEditor(app);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Stop and go back to editing the scene");
+        }
+    }
 
     ImGui::SameLine(0.f, 24.f);
     ImGui::BeginGroup();
@@ -708,11 +914,11 @@ void transportBar(App& app, float y, float width, float height, float fps) {
     const std::string stage = app.sim.stage();
     char overlay[160];
     std::snprintf(overlay, sizeof(overlay), "%s  %.0f%%", stage.empty() ? "No run" : stage.c_str(),
-        100.0 * app.snap.progress);
-    ImGui::ProgressBar(float(app.snap.progress), ImVec2(progW, bh * 0.45f), overlay);
+        100.0 * app.live.progress);
+    ImGui::ProgressBar(float(app.live.progress), ImVec2(progW, bh * 0.45f), overlay);
     ImGui::PushFont(gFontSmall);
-    ImGui::TextColored(kTextDim, "step %lld   dt %s s   wall %s", (long long)app.snap.step,
-        formatValue(app.snap.timestep).c_str(), formatTime(app.sim.wallclock()).c_str());
+    ImGui::TextColored(kTextDim, "step %lld   dt %s s   wall %s", (long long)app.live.step,
+        formatValue(app.live.timestep).c_str(), formatTime(app.sim.wallclock()).c_str());
     ImGui::PopFont();
     ImGui::EndGroup();
 
@@ -737,18 +943,84 @@ void transportBar(App& app, float y, float width, float height, float fps) {
     ImGui::End();
 }
 
+void showFrame(App& app, int index) {
+    app.replay = index;
+    app.snap = index >= 0 ? app.history.frames[index] : app.live;
+    app.needRecolor = true;
+}
+
+/// Scrubber over the recorded frames of the run, like a video timeline.
+void timeline(App& app, float left, float right, float bottom) {
+    const int n = int(app.history.frames.size());
+    if (n < 2) {
+        return;
+    }
+    const float h = ImGui::GetFrameHeight() + 2.f * 10.f;
+    ImGui::SetNextWindowPos(ImVec2(left + 12.f, bottom - h - 10.f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(right - left - 24.f, h), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.f, 10.f));
+    ImGui::Begin("##timeline", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::PopStyleVar();
+    const bool live = app.replay < 0;
+    const float bw = 64.f * app.uiScale;
+    if (ImGui::Button(app.replayPlaying ? "Pause##rp" : "Play##rp", ImVec2(bw, 0))) {
+        if (live) {
+            showFrame(app, 0);
+        }
+        app.replayPlaying = !app.replayPlaying;
+        app.replayClock = 0.0;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Replay the recorded run");
+    }
+    ImGui::SameLine();
+    int frame = live ? n - 1 : app.replay;
+    const std::string label = formatTime(app.history.frames[frame].time);
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 2.f * bw - 2.f * ImGui::GetStyle().ItemSpacing.x);
+    if (ImGui::SliderInt("##frame", &frame, 0, n - 1, label.c_str())) {
+        showFrame(app, frame);
+        app.replayPlaying = false;
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(bw);
+    ImGui::DragFloat("##fps", &app.replayFps, 0.5f, 1.f, 240.f, "%.0f fps");
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Replay speed in recorded frames per second");
+    }
+    ImGui::SameLine();
+    if (live) {
+        ImGui::BeginDisabled();
+    }
+    if (accentButton("Live", ImVec2(bw, 0))) {
+        app.replayPlaying = false;
+        showFrame(app, -1);
+    }
+    if (live) {
+        ImGui::EndDisabled();
+    }
+    ImGui::End();
+}
+
 void viewportOverlay(App& app, float left, float top, float right, float bottom) {
+    if (app.sandbox && app.editing) {
+        return;  // the editor draws its own overlay
+    }
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     // simulated time, large, top-left of the viewport
     const float x = left + 24.f, y = top + 20.f;
-    if (app.runningScenario >= 0) {
-        const std::string title = scenarios()[app.runningScenario].name;
+    if (app.runningScenario >= 0 || app.runningScenario == -2) {
+        std::string title = app.runningScenario >= 0 ? scenarios()[app.runningScenario].name : "Sandbox scene";
+        if (app.replay >= 0) {
+            title += "   (replay)";
+        }
         dl->AddText(gFontSmall, gFontSmall->FontSize, ImVec2(x, y), ImGui::GetColorU32(kTextDim),
             title.c_str());
         const std::string t = "t = " + formatTime(app.snap.time);
         dl->AddText(gFontLarge, gFontLarge->FontSize, ImVec2(x, y + gFontSmall->FontSize + 4.f),
             ImGui::GetColorU32(kText), t.c_str());
-    } else {
+    } else if (!app.sandbox) {
         const char* hint = "Pick a scenario and press Launch";
         const ImVec2 sz = gFontLarge->CalcTextSizeA(gFontLarge->FontSize, FLT_MAX, 0.f, hint);
         dl->AddText(gFontLarge, gFontLarge->FontSize,
@@ -759,7 +1031,8 @@ void viewportOverlay(App& app, float left, float top, float right, float bottom)
     // colour legend, bottom-right of the viewport
     if (app.snap.count() > 0 && app.snap.hasField[int(app.color.field)]) {
         const float lw = 220.f * app.uiScale, lh = 10.f;
-        const float lx = right - lw - 24.f, ly = bottom - 46.f;
+        const float lift = app.history.frames.size() >= 2 ? ImGui::GetFrameHeight() + 30.f : 0.f;
+        const float lx = right - lw - 24.f, ly = bottom - 46.f - lift;
         const char* name = fieldName(app.color.field);
         dl->AddRectFilled(ImVec2(lx - 12.f, ly - gFontSmall->FontSize - 14.f),
             ImVec2(lx + lw + 12.f, ly + lh + gFontSmall->FontSize + 10.f),
@@ -804,7 +1077,12 @@ void helpWindows(App& app) {
             { "Left drag", "Orbit the camera" },
             { "Right / middle drag", "Pan" },
             { "Scroll", "Zoom" },
-            { "Enter", "Launch selected scenario" },
+            { "Enter", "Launch the scenario / run the sandbox scene" },
+            { "Drag from palette", "Sandbox: place a new object" },
+            { "Drag a body", "Sandbox: move it (Shift: up/down, Ctrl: snap)" },
+            { "Drag yellow handle", "Sandbox: set velocity (Shift: vertical)" },
+            { "Double-click a body", "Sandbox: focus the camera on it" },
+            { "Del / Ctrl+D", "Sandbox: delete / duplicate the selection" },
             { "Space", "Pause / resume" },
             { "Esc", "Stop the run" },
             { "F", "Frame all particles" },
@@ -865,7 +1143,7 @@ void handleInput(App& app, Mouse& mouse, float dt) {
     mouse.lastX = mx, mouse.lastY = my, mouse.init = true;
 
     if (!io.WantCaptureMouse) {
-        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && !app.editorMouse) {
             app.camera.yaw -= dx * 0.006f;
             app.camera.pitch = std::min(std::max(app.camera.pitch + dy * 0.006f, -1.55f), 1.55f);
         }
@@ -886,7 +1164,7 @@ void handleInput(App& app, Mouse& mouse, float dt) {
             for (int i = 0; i < 3; ++i) {
                 app.camera.target[i] += (-dx * r[i] + dy * u[i]) * k;
             }
-            app.trackCenter = false;
+            app.follow = Follow::None;
             app.autoFrame = false;
         }
         if (io.MouseWheel != 0.f) {
@@ -911,7 +1189,11 @@ void handleInput(App& app, Mouse& mouse, float dt) {
             app.sim.stop();
         }
         if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
-            frameAll(app);
+            if (app.sandbox && app.editing) {
+                app.editor.frame(app.camera);
+            } else {
+                frameAll(app);
+            }
         }
         if (ImGui::IsKeyPressed(ImGuiKey_A, false)) {
             app.autoFrame = !app.autoFrame;
@@ -1001,6 +1283,23 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Failed to initialise the renderer\n");
         return 1;
     }
+    if (app.opt.sandbox) {
+        app.sandbox = true;
+        app.sandboxTabRequest = 1;
+        if (app.opt.scenePath) {
+            Scene s;
+            std::string err;
+            if (!loadScene(s, app.opt.scenePath, err)) {
+                std::fprintf(stderr, "%s\n", err.c_str());
+                return 1;
+            }
+            app.editor.load(s);
+        } else if (app.opt.example >= 0) {
+            app.editor.load(makeExample(std::min(app.opt.example, exampleCount() - 1)));
+        }
+        app.editor.frame(app.camera);
+        app.camera.pitch = 0.6f;
+    }
     if (app.opt.autostart) {
         startRun(app);
     }
@@ -1017,7 +1316,31 @@ int main(int argc, char** argv) {
         fps = fps == 0.f ? 1.f / std::max(dt, 1e-3f) : fps * 0.95f + 0.05f / std::max(dt, 1e-3f);
 
         // pick up new simulation data
-        if (app.sim.fetch(app.snap, app.snapVersion)) {
+        bool fresh = false;
+        if (app.sim.fetch(app.live, app.snapVersion)) {
+            app.history.add(app.live);
+            if (app.replay < 0) {
+                app.snap = app.live;
+                fresh = true;
+            }
+        }
+        if (app.replayPlaying && app.replay >= 0) {
+            app.replayClock += double(dt) * app.replayFps;
+            int next = app.replay;
+            while (app.replayClock >= 1.0) {
+                app.replayClock -= 1.0;
+                ++next;
+            }
+            if (next >= int(app.history.frames.size())) {
+                next = int(app.history.frames.size()) - 1;
+                app.replayPlaying = false;
+            }
+            if (next != app.replay) {
+                showFrame(app, next);
+                fresh = true;
+            }
+        }
+        if (fresh) {
             app.needRecolor = true;
             // multi-stage scenarios can move or rescale the particles between stages
             if (app.sim.stageIndex() != app.lastStage) {
@@ -1031,8 +1354,13 @@ int main(int argc, char** argv) {
             if (app.autoFrame && !app.frameOnNext) {
                 app.goal.valid = computeFraming(app, app.goal.target, app.goal.distance);
             }
-            if (app.trackCenter && app.snap.count() > 0) {
+            if (app.follow == Follow::CentreOfMass && app.snap.count() > 0) {
                 centerOfMass(app.snap, app.camera.target);
+                app.goal.valid = false;
+            } else if (app.follow == Follow::Body) {
+                if (bodyCentre(app.snap, app.followBody, app.camera.target)) {
+                    app.goal.valid = false;
+                }
             }
         }
         if (app.autoFrame && app.goal.valid) {
@@ -1042,7 +1370,19 @@ int main(int argc, char** argv) {
             }
             app.camera.distance *= std::pow(app.goal.distance / app.camera.distance, k);
         }
-        if (app.needRecolor) {
+        const bool editorVisible = app.sandbox && app.editing;
+        if (editorVisible != !app.particlesShown) {
+            app.particlesShown = !editorVisible;
+            if (editorVisible) {
+                app.renderer.upload({}, {});
+                app.editor.frame(app.camera);
+                app.autoFrame = false;
+                app.goal.valid = false;
+            } else {
+                app.needRecolor = true;
+            }
+        }
+        if (app.needRecolor && app.particlesShown) {
             recolor(app);
             app.renderer.upload(app.snap.pos, app.rgb);
             app.needRecolor = false;
@@ -1051,7 +1391,6 @@ int main(int argc, char** argv) {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
-        handleInput(app, mouse, dt);
 
         int fw, fh, ww, wh;
         glfwGetFramebufferSize(app.window, &fw, &fh);
@@ -1070,8 +1409,20 @@ int main(int argc, char** argv) {
             transportBar(app, bottom, float(ww), barH, fps);
             const float left = app.showScenario ? 352.f * app.uiScale + 12.f : 0.f;
             const float right = app.showAppearance ? float(ww) - 332.f * app.uiScale - 12.f : float(ww);
+            if (!(app.sandbox && app.editing)) {
+                timeline(app, left, right, bottom);
+            }
             viewportOverlay(app, left, menuH, right, bottom);
+            app.editorMouse = false;
+            if (app.sandbox && app.editing) {
+                ViewRect view;
+                view.width = float(ww), view.height = float(wh);
+                view.left = left, view.right = right, view.top = menuH, view.bottom = bottom;
+                app.editorMouse = app.editor.viewport(app.camera, view, app.uiScale);
+                app.editor.shortcuts();
+            }
         }
+        handleInput(app, mouse, dt);
         helpWindows(app);
         ImGui::Render();
 

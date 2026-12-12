@@ -15,7 +15,7 @@ endif()
 add_executable(opensph-studio
     src/main.cpp
     src/Renderer.cpp
-    src/Simulation.cpp
+    src/Simulation.cpp src/Scene.cpp src/Editor.cpp
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp
