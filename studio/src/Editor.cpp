@@ -679,7 +679,7 @@ void Editor::bodyProperties(Body& b, float uiScale) {
     }
     float radius = float(b.radius / 1e3);
     row("Radius");
-    if (ImGui::DragFloat("##radius", &radius, radius * 0.01f, 0.1f, 50000.f, "%.3g km", ImGuiSliderFlags_Logarithmic)) {
+    if (ImGui::DragFloat("##radius", &radius, radius * 0.01f, 0.1f, 50000.f, "%.5g km", ImGuiSliderFlags_Logarithmic)) {
         b.radius = std::max(0.1, double(radius)) * 1e3;
     }
     float pos[3] = { float(b.pos[0] / 1e3), float(b.pos[1] / 1e3), float(b.pos[2] / 1e3) };
