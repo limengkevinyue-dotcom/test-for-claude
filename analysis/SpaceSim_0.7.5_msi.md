@@ -1,7 +1,9 @@
 # SpaceSim 0.7.5 MSI analysis
 
-Static analysis only; nothing was executed. The extracted binaries are not
-committed (two exceed GitHub's 100 MB file limit); re-create them with:
+Static analysis only; nothing was executed. The extracted files are in
+`extracted_msi/`; `SpaceSim.pdb` and `assets.data` exceed GitHub's 100 MB file
+limit and are stored with Git LFS (`git lfs pull` to fetch them). To re-create
+them from the installer:
 
 ```bash
 msiextract -C extracted_msi SpaceSim_0.7.5.msi
