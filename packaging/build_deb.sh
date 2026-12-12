@@ -35,7 +35,8 @@ sed -i 's/-march=native -mtune=native/-march=x86-64-v2 -mtune=generic/' "$SRC/CM
 
 # 3. Build.
 cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
-      -DSPH_VERSION="$VERSION" -DWITH_TBB=ON -DWITH_HDF5=ON
+      -DSPH_VERSION="$VERSION" -DWITH_TBB=ON -DWITH_HDF5=ON \
+      -DCMAKE_SKIP_RPATH=ON   # HDF5 is in the default library path; no RUNPATH
 cmake --build "$BUILD" -j"$(nproc)"
 
 # 4. Stage the package tree.
