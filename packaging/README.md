@@ -1,8 +1,9 @@
-# spacesim_1.0.0_amd64.deb — OpenSPH for Linux
+# spacesim_1.1.0_amd64.deb — OpenSPH and OpenSPH Studio for Linux
 
 This builds **OpenSPH** (MIT licence, Pavel Ševeček,
-<https://gitlab.com/sevecekp/sph>) from source and packages it as
-`spacesim_1.0.0_amd64.deb` for Ubuntu 24.04 / Linux Mint 22 (amd64).
+<https://gitlab.com/sevecekp/sph>) and **OpenSPH Studio** (`studio/`, a
+real-time Dear ImGui interface for it) from source and packages them as
+`spacesim_1.1.0_amd64.deb` for Ubuntu 24.04 / Linux Mint 22 (amd64).
 
 It is **not** a port of the commercial SpaceSim program in `extracted_msi/`.
 SpaceSim's own code (~33,700 functions) is closed source, and decompiling it
@@ -11,37 +12,38 @@ was not feasible; OpenSPH is the open-source simulation engine by the same autho
 ## Build
 
 ```bash
-sudo apt-get install -y build-essential cmake git libwxgtk3.2-dev libtbb-dev libhdf5-dev dpkg-dev
+sudo apt-get install -y build-essential cmake git pkg-config libwxgtk3.2-dev libtbb-dev libhdf5-dev libglfw3-dev libglew-dev dpkg-dev
 ```
 
 ```bash
 packaging/build_deb.sh
 ```
 
-The source is cloned into `_work/` at a pinned commit, built with portable
-flags (`-march=x86-64-v2` instead of upstream's `-march=native`), and the
-package is written to the repository root.
+OpenSPH is cloned into `_work/` at a pinned commit and Dear ImGui at tag
+`v1.91.5`. Both are built with portable flags (`-march=x86-64-v2` instead of
+upstream's `-march=native`), and the package is written to the repository root.
 
 ## Install
 
 ```bash
-sudo apt install ./spacesim_1.0.0_amd64.deb
+sudo apt install ./spacesim_1.1.0_amd64.deb
 ```
 
 Commands installed:
 
 | Command | What it is |
 |---|---|
-| `opensph` (also `spacesim`) | Graphical application |
+| `opensph-studio` (also `spacesim`) | Real-time interface: pick a scenario, launch it, watch it ([details](../studio/README.md)) |
+| `opensph` | OpenSPH's own node editor (wxWidgets) for building custom simulations |
 | `opensph-cli` | Runs simulations set up in the GUI, without a display |
 | `opensph-info` | Prints metadata of OpenSPH output files |
 
-A desktop entry ("OpenSPH") is added to the application menu.
+Two menu entries are added: "OpenSPH Studio" and "OpenSPH Editor".
 
 ## Verification (Ubuntu 24.04, 2026-12-12)
 
-Built package: 2,661,200 bytes, SHA-256
-`71de48cced744fa4dae51d6450dfa68842f342dd8e9f076537d00c8eff09a536`
+Built package: 3,502,382 bytes, SHA-256
+`4364cc4166d86d183ff97844a9b63c1c8262f3df32ce06e03e422da55a6ebb92`
 (rebuilding gives a different hash because the changelog carries the build date).
 
 - Installs with `apt`; all shared libraries resolve; no RUNPATH.
@@ -49,8 +51,9 @@ Built package: 2,661,200 bytes, SHA-256
 - `opensph` starts and shows its main window (tested under Xvfb).
 - Clean-install test in a fresh `ubuntu:24.04` container (no build tools):
   installs with only runtime dependencies, runs the impact and N-body
-  simulations, starts the GUI, passes `desktop-file-validate`, and
-  `apt purge` leaves no files behind.
+  simulations, starts the GUI, runs the asteroid collision in OpenSPH Studio
+  (rendered with Mesa's software OpenGL), passes `desktop-file-validate`,
+  and `apt purge` leaves no files behind (25/25 checks).
 - `opensph-cli` and `opensph-info` run.
 - lintian: only the placeholder maintainer address (`packager@localhost`)
   and missing man pages remain.
