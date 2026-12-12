@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Build OpenSPH (MIT, Pavel Sevecek) from source and package it as
+# spacesim_1.0.0_amd64.deb for Ubuntu 24.04 / Linux Mint 22 (amd64).
+#
+# Usage: packaging/build_deb.sh [WORK_DIR]
+#   WORK_DIR  where the source is cloned and built (default: ./_work)
+# Output:     ./spacesim_1.0.0_amd64.deb (repository root)
+set -euo pipefail
+
+PKG=spacesim
+VERSION=1.0.0
+ARCH=amd64
+UPSTREAM_URL=https://gitlab.com/sevecekp/sph.git
+UPSTREAM_COMMIT=c2141cf57c4ef8ed908ed0ceac9382c4522e2298
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+WORK=$(realpath -m "${1:-$ROOT/_work}")
+SRC=$WORK/opensph
+BUILD=$WORK/build
+STAGE=$WORK/pkgroot
+OUT=$ROOT/${PKG}_${VERSION}_${ARCH}.deb
+
+# 1. Source, pinned to a known commit.
+if [ ! -d "$SRC/.git" ]; then
+    git clone --filter=blob:none "$UPSTREAM_URL" "$SRC"
+fi
+git -C "$SRC" fetch --depth 1 origin "$UPSTREAM_COMMIT" 2>/dev/null || true
+git -C "$SRC" checkout -q --force "$UPSTREAM_COMMIT"
+
+# 2. Portable flags: upstream builds Release with -march=native, which would
+#    make the package crash on CPUs older than the build machine.
+#    x86-64-v2 keeps the SSE4.1 the code requires.
+sed -i 's/-march=native -mtune=native/-march=x86-64-v2 -mtune=generic/' "$SRC/CMakeLists.txt"
+
+# 3. Build.
+cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
+      -DSPH_VERSION="$VERSION" -DWITH_TBB=ON -DWITH_HDF5=ON
+cmake --build "$BUILD" -j"$(nproc)"
+
+# 4. Stage the package tree.
+rm -rf "$STAGE"
+install -d "$STAGE/DEBIAN" "$STAGE/usr/bin" \
+           "$STAGE/usr/share/doc/$PKG" "$STAGE/usr/share/applications"
+for exe in opensph opensph-cli opensph-info; do
+    bin=$(find "$BUILD" -type f -name "$exe" -perm -u+x | head -1)
+    [ -n "$bin" ] || { echo "missing build output: $exe" >&2; exit 1; }
+    install -m 0755 -s "$bin" "$STAGE/usr/bin/$exe"
+done
+ln -s opensph "$STAGE/usr/bin/spacesim"
+install -m 0644 "$HERE/spacesim.desktop" "$STAGE/usr/share/applications/"
+
+{
+    echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
+    echo "Upstream-Name: OpenSPH"
+    echo "Source: $UPSTREAM_URL (commit $UPSTREAM_COMMIT)"
+    echo
+    echo "Files: *"
+    echo "Copyright: 2018 Pavel Sevecek"
+    echo "License: MIT"
+    sed 's/^$/./; s/^/ /' "$SRC/LICENSE"
+} > "$STAGE/usr/share/doc/$PKG/copyright"
+printf '%s (%s) noble; urgency=medium\n\n  * Package OpenSPH commit %s.\n\n -- %s  %s\n' \
+    "$PKG" "$VERSION" "${UPSTREAM_COMMIT:0:12}" "spacesim packager <packager@localhost>" \
+    "$(date -R)" | gzip -9n > "$STAGE/usr/share/doc/$PKG/changelog.gz"
+
+# 5. Control file, with runtime dependencies computed from the binaries.
+mkdir -p "$WORK/shlibs/debian"
+: > "$WORK/shlibs/debian/control"
+DEPENDS=$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$STAGE"/usr/bin/opensph* 2>/dev/null \
+          | sed -n 's/^shlibs:Depends=//p')
+SIZE=$(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)
+cat > "$STAGE/DEBIAN/control" <<EOF
+Package: $PKG
+Version: $VERSION
+Architecture: $ARCH
+Maintainer: spacesim packager <packager@localhost>
+Installed-Size: $SIZE
+Depends: $DEPENDS
+Section: science
+Priority: optional
+Homepage: https://gitlab.com/sevecekp/sph
+Description: OpenSPH hydrodynamic and N-body simulation suite
+ OpenSPH is a library and graphical application for smoothed-particle
+ hydrodynamics (SPH) and N-body simulations, specialised for asteroid
+ impacts. Built from upstream source (MIT licence, Pavel Sevecek).
+ .
+ This package is OpenSPH, not the commercial SpaceSim program.
+ It provides opensph (GUI; also as spacesim), opensph-cli and opensph-info.
+EOF
+
+# 6. Build the .deb.
+dpkg-deb --root-owner-group --build "$STAGE" "$OUT"
+echo "built $OUT"
