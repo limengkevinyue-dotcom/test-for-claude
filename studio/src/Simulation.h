@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+#include "Scene.h"
+
 namespace Studio {
 
 enum class Field { Speed = 0, Density, Damage, Energy, Body, Count };
@@ -49,6 +51,8 @@ public:
 
     /// Builds the scenario's node tree and starts it on a worker thread.
     void start(int scenarioIndex, int particleCount, double durationOverride /* <= 0: preset default */);
+    /// Builds a run from bodies placed in the sandbox editor.
+    void startScene(const Scene& scene);
     void pause(bool paused);
     void stop();
 
@@ -70,6 +74,10 @@ public:
 
 private:
     void join();
+    void reset();
+    /// Runs `build()` on the worker thread, then runs the node it returns.
+    template <typename Build>
+    void launch(Build build, double durationOverride);
 
     std::thread worker_;
     std::atomic<RunState> state_{ RunState::Idle };

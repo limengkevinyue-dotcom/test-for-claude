@@ -9,7 +9,7 @@
 set -euo pipefail
 
 PKG=spacesim
-VERSION=1.1.0
+VERSION=1.2.0
 ARCH=amd64
 UPSTREAM_URL=https://gitlab.com/sevecekp/sph.git
 UPSTREAM_COMMIT=c2141cf57c4ef8ed908ed0ceac9382c4522e2298
@@ -77,7 +77,7 @@ install -m 0644 "$HERE/spacesim.desktop" "$HERE/opensph-studio.desktop" "$STAGE/
     echo "License: MIT"
     sed 's/^$/./; s/^/ /' "$IMGUI/LICENSE.txt"
 } > "$STAGE/usr/share/doc/$PKG/copyright"
-printf '%s (%s) noble; urgency=medium\n\n  * Package OpenSPH commit %s with OpenSPH Studio.\n\n -- %s  %s\n' \
+printf '%s (%s) noble; urgency=medium\n\n  * Package OpenSPH commit %s with OpenSPH Studio (sandbox editor,\n    trajectory preview, replay timeline, body-follow camera).\n\n -- %s  %s\n' \
     "$PKG" "$VERSION" "${UPSTREAM_COMMIT:0:12}" "spacesim packager <packager@localhost>" \
     "$(date -R)" | gzip -9n > "$STAGE/usr/share/doc/$PKG/changelog.gz"
 
@@ -102,9 +102,12 @@ Description: OpenSPH simulation suite with the OpenSPH Studio interface
  hydrodynamics (SPH) and N-body simulations, specialised for asteroid
  impacts. Built from upstream source (MIT licence, Pavel Sevecek).
  .
- OpenSPH Studio is a real-time interface for it: pick a scenario, launch it
- and watch the particles evolve in an OpenGL view with glow and lit-sphere
- rendering, colour maps and an orbit camera.
+ OpenSPH Studio is a real-time interface for it: pick a scenario, or build
+ your own in the sandbox by dragging asteroids, icy bodies, iron bodies and
+ planets into the scene, setting their velocities and previewing their
+ trajectories and impacts. Runs are shown live in an OpenGL view with glow
+ and lit-sphere rendering, colour maps, a replay timeline and a camera that
+ can follow any body.
  .
  This package is OpenSPH, not the commercial SpaceSim program. It provides
  opensph-studio (also as spacesim), opensph (classic editor), opensph-cli
